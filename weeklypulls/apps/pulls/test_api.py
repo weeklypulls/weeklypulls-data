@@ -71,7 +71,30 @@ def test_pulls_list_annotates_series(api_client, pull):
     assert response.status_code == 200
     body = response.json()
     assert body["count"] == 1
-    assert body["results"][0]["series_title"] == "Test Series"
+    result = body["results"][0]
+    assert result["series_title"] == "Test Series"
+    assert result["series_publisher"] == "Marvel"
+    assert result["created_at"]
+
+
+def test_pulls_list_sorts_by_publisher_and_date_pulled(api_client, pull, user):
+    dc = ComicVinePublisher.objects.create(cv_id=10, name="DC Comics")
+    ComicVineVolume.objects.create(
+        cv_id=2000,
+        name="Other Series",
+        publisher=dc,
+        cache_expires=timezone.now() + timedelta(days=1),
+    )
+    newer = Pull.objects.create(owner=user, pull_list=pull.pull_list, series_id=2000)
+
+    def titles(ordering):
+        response = api_client.get(f"/pulls/?ordering={ordering}")
+        return [r["series_title"] for r in response.json()["results"]]
+
+    assert titles("series_publisher") == ["Other Series", "Test Series"]
+    assert titles("-created_at") == ["Other Series", "Test Series"]
+    assert titles("created_at") == ["Test Series", "Other Series"]
+    assert newer.created_at > pull.created_at
 
 
 def test_mark_read_and_unread_issues(api_client, pull, issues):

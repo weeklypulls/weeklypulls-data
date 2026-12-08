@@ -45,6 +45,7 @@ class PullSerializer(serializers.HyperlinkedModelSerializer):
     )
     series_title = serializers.SerializerMethodField()
     series_start_year = serializers.SerializerMethodField()
+    series_publisher = serializers.SerializerMethodField()
 
     def validate_pull_list_id(self, pull_list):
         request = self.context.get("request")
@@ -57,7 +58,11 @@ class PullSerializer(serializers.HyperlinkedModelSerializer):
         # instances that didn't come from it (e.g. just created).
         if hasattr(obj, field):
             return getattr(obj, field)
-        model_field = {"series_title": "name", "series_start_year": "start_year"}[field]
+        model_field = {
+            "series_title": "name",
+            "series_start_year": "start_year",
+            "series_publisher": "publisher__name",
+        }[field]
         return (
             ComicVineVolume.objects.filter(cv_id=obj.series_id)
             .values_list(model_field, flat=True)
@@ -70,6 +75,9 @@ class PullSerializer(serializers.HyperlinkedModelSerializer):
     def get_series_start_year(self, obj):
         return self._volume_field(obj, "series_start_year")
 
+    def get_series_publisher(self, obj):
+        return self._volume_field(obj, "series_publisher")
+
     class Meta:
         model = Pull
         fields = (
@@ -79,7 +87,10 @@ class PullSerializer(serializers.HyperlinkedModelSerializer):
             "pull_list_id",
             "series_title",
             "series_start_year",
+            "series_publisher",
+            "created_at",
         )
+        read_only_fields = ("created_at",)
 
 
 class VolumeSearchPublisherSerializer(serializers.Serializer):
@@ -254,13 +265,14 @@ class PullViewSet(viewsets.ModelViewSet):
     ordering_fields = (
         "series_title",
         "series_start_year",
+        "series_publisher",
         "pull_list__title",
         "created_at",
     )
     ordering = ("series_title",)
 
     def get_queryset(self):
-        # Annotate series_title/series_start_year (joined by cv_id, not a real FK) so
+        # Annotate series_title/series_start_year/series_publisher (joined by cv_id, not a real FK) so
         # OrderingFilter/SearchFilter can sort/search on them at the DB level.
         volumes = ComicVineVolume.objects.filter(cv_id=OuterRef("series_id"))
         return (
@@ -270,6 +282,7 @@ class PullViewSet(viewsets.ModelViewSet):
             .annotate(
                 series_title=Subquery(volumes.values("name")[:1]),
                 series_start_year=Subquery(volumes.values("start_year")[:1]),
+                series_publisher=Subquery(volumes.values("publisher__name")[:1]),
             )
         )
 
