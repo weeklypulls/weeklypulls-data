@@ -110,6 +110,21 @@ def test_mark_read_and_unread_issues(api_client, pull, issues):
     assert [int(i["id"]) for i in response.json()["results"]] == [5002]
 
 
+def test_mark_unread(api_client, pull, issues):
+    api_client.post(f"/pulls/{pull.id}/mark_read/", {"issue_id": 5001})
+    api_client.post(f"/pulls/{pull.id}/mark_read/", {"issue_id": 5002})
+
+    response = api_client.post(f"/pulls/{pull.id}/mark_unread/", {"issue_id": 5001})
+
+    assert response.status_code == 200
+    assert response.json()["read"] == [5002]
+    pull.refresh_from_db()
+    assert pull.read == [5002]
+    # Unmarking an issue that isn't read is a no-op, not an error.
+    response = api_client.post(f"/pulls/{pull.id}/mark_unread/", {"issue_id": 5001})
+    assert response.json()["read"] == [5002]
+
+
 def test_mark_read_requires_issue_id(api_client, pull):
     response = api_client.post(f"/pulls/{pull.id}/mark_read/", {})
     assert response.status_code == 400

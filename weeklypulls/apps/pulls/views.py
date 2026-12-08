@@ -1,4 +1,5 @@
 import logging
+from django.db import transaction
 from django.db.models import OuterRef, Q, F, Subquery
 from django.db.models.functions import Coalesce
 from rest_framework.filters import OrderingFilter, SearchFilter
@@ -312,9 +313,12 @@ class PullViewSet(viewsets.ModelViewSet):
         else:
             serializer.save(owner=self.request.user)
 
-    @action(detail=True, methods=["post"])
-    def mark_read(self, request, pk=None):
-        """Mark a single issue id as read for this pull."""
+    def _set_read(self, request, read: bool):
+        """Add or remove one issue id in this pull's read list.
+
+        Row-locked so two quick clicks on different issues of the same pull
+        can't overwrite each other.
+        """
         pull = self.get_object()
         try:
             issue_id = int(request.data.get("issue_id"))
@@ -322,13 +326,30 @@ class PullViewSet(viewsets.ModelViewSet):
             return Response(
                 {"detail": "issue_id required"}, status=status.HTTP_400_BAD_REQUEST
             )
-        current = set(pull.read or [])
-        if issue_id not in current:
-            current.add(issue_id)
-            pull.read = list(current)
-            pull.save(update_fields=["read"])
+        with transaction.atomic():
+            locked = Pull.objects.select_for_update().get(pk=pull.pk)
+            current = set(locked.read or [])
+            changed = (issue_id not in current) if read else (issue_id in current)
+            if changed:
+                if read:
+                    current.add(issue_id)
+                else:
+                    current.discard(issue_id)
+                locked.read = sorted(current)
+                locked.save(update_fields=["read", "modified_at"])
+        pull.read = locked.read
         serializer = self.get_serializer(pull)
         return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"])
+    def mark_read(self, request, pk=None):
+        """Mark a single issue id as read for this pull."""
+        return self._set_read(request, read=True)
+
+    @action(detail=True, methods=["post"])
+    def mark_unread(self, request, pk=None):
+        """Mark a single issue id as unread for this pull."""
+        return self._set_read(request, read=False)
 
     @action(detail=False, methods=["get"])
     def unread_issues(self, request):
