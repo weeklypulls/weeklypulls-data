@@ -97,17 +97,37 @@ def test_issue_defaults_from_basic_issue(settings):
 
 
 class FakeComicvine:
-    """Stands in for simyan's client and records the requests made."""
+    """Stands in for simyan's client: applies the id/volume/store_date
+    filters we use, and counts each call as one real request on `service`."""
 
-    def __init__(self, issues, volumes):
+    def __init__(self, issues, volumes, service=None):
         self.issues = issues
         self.volumes = {v["id"]: v for v in volumes}
+        self.service = service
         self.volume_requests = []
+        self.issue_requests = []
+
+    def _spend(self):
+        if self.service is not None:
+            self.service.requests_made += 1
 
     def list_issues(self, params, max_results):
-        return [BasicIssue.model_validate(i) for i in self.issues]
+        self._spend()
+        self.issue_requests.append(params)
+        results = self.issues
+        for part in params.get("filter", "").split(","):
+            key, _, value = part.partition(":")
+            if key == "volume":
+                ids = {int(v) for v in value.split("|")}
+                results = [i for i in results if i["volume"]["id"] in ids]
+            elif key == "store_date":
+                low, high = value.split("|")
+                results = [i for i in results if low <= i["store_date"] <= high]
+        offset = int(params.get("offset", 0))
+        return [BasicIssue.model_validate(i) for i in results[offset:]][:max_results]
 
     def list_volumes(self, params, max_results):
+        self._spend()
         self.volume_requests.append(params)
         ids = [int(v) for v in params["filter"].removeprefix("id:").split("|")]
         return [
@@ -117,14 +137,14 @@ class FakeComicvine:
         ]
 
     def get_volume(self, volume_id):
-        raise AssertionError("weekly prime should not look up volumes one at a time")
+        raise AssertionError("volumes should be looked up in batches")
 
 
-def _issue_payload(issue_id, volume_id):
+def _issue_payload(issue_id, volume_id, store_date="2026-12-02"):
     return {
         **_entry(issue_id, f"Issue {issue_id}"),
         "issue_number": "1",
-        "store_date": "2026-12-02",
+        "store_date": store_date,
         "date_added": "2026-11-01 12:00:00",
         "date_last_updated": "2026-11-02 12:00:00",
         "image": IMAGE,
@@ -132,13 +152,13 @@ def _issue_payload(issue_id, volume_id):
     }
 
 
-def _volume_payload(volume_id, publisher=(31, "Marvel")):
+def _volume_payload(volume_id, publisher=(31, "Marvel"), count=3):
     return {
         **_entry(volume_id, f"Series {volume_id}"),
         "date_added": "2026-01-01 00:00:00",
         "date_last_updated": "2026-01-02 00:00:00",
         "image": IMAGE,
-        "count_of_issues": 3,
+        "count_of_issues": count,
         "publisher": _entry(*publisher) if publisher else None,
         "start_year": "2026",
     }
@@ -289,3 +309,112 @@ def test_weekly_prime_failure_resumes_instead_of_completing(settings, monkeypatc
     assert summary["complete"] is False
     assert summary["next_page"] == 2  # resume at the issue that failed
     assert ComicVineIssue.objects.filter(cv_id=9001).exists()
+
+
+def _service_with(fake_issues=(), fake_volumes=()):
+    service = ComicVineService()
+    service.cv = FakeComicvine(list(fake_issues), list(fake_volumes), service)
+    return service
+
+
+def _marvel():
+    return ComicVinePublisher.objects.get_or_create(cv_id=31, name="Marvel")[0]
+
+
+def _cached_volume(cv_id, count=3, expires_in=timedelta(days=1)):
+    return ComicVineVolume.objects.create(
+        cv_id=cv_id,
+        name=f"Series {cv_id}",
+        count_of_issues=count,
+        publisher=_marvel(),
+        cache_expires=timezone.now() + expires_in,
+    )
+
+
+def test_prime_week_serves_a_fresh_week_without_requests(settings):
+    settings.COMICVINE_API_KEY = ""
+    service = _service_with([_issue_payload(9001, 2001)], [_volume_payload(2001)])
+
+    first = service.prime_week(date(2026, 11, 30))
+    second = service.prime_week(date(2026, 11, 30))
+
+    assert first["complete"] and second["complete"]
+    # One issues page plus one series batch, then nothing on the repeat.
+    assert service.requests_made == 2
+
+
+def test_prime_week_freezes_old_weeks_and_refreshes_recent_ones(settings):
+    settings.COMICVINE_API_KEY = ""
+    service = _service_with()
+    today = timezone.now().date()
+    old = today - timedelta(weeks=10)
+    recent = today - timedelta(days=today.weekday())
+
+    assert service.week_expiry(old) > timezone.now() + timedelta(days=300)
+    assert service.week_expiry(recent) < timezone.now() + timedelta(days=2)
+
+
+def test_prime_week_failure_is_retried_not_saved_as_empty(settings, monkeypatch):
+    settings.COMICVINE_API_KEY = ""
+    service = _service_with()
+
+    def down(*args, **kwargs):
+        raise RuntimeError("ComicVine is down")
+
+    monkeypatch.setattr(service.cv, "list_issues", down)
+
+    info = service.prime_week(date(2026, 11, 30))
+
+    from weeklypulls.apps.comicvine.models import ComicVineWeek
+
+    week = ComicVineWeek.objects.get(week_start=date(2026, 11, 30))
+    assert info["complete"] is False
+    assert week.priming_complete is False
+    assert week.api_fetch_failed is True
+    assert week.cache_expires < timezone.now() + timedelta(minutes=10)
+
+
+def test_refresh_volumes_batches_and_updates_existing(settings):
+    settings.COMICVINE_API_KEY = ""
+    _cached_volume(2001, count=3)
+    service = _service_with(
+        fake_volumes=[_volume_payload(2001, count=9), _volume_payload(2002)]
+    )
+
+    refreshed = service.refresh_volumes([2001, 2002, 2003])
+
+    assert sorted(refreshed) == [2001, 2002]
+    assert service.requests_made == 1
+    assert ComicVineVolume.objects.get(cv_id=2001).count_of_issues == 9
+
+
+def test_backfill_issues_fetches_many_series_per_request(settings):
+    settings.COMICVINE_API_KEY = ""
+    volumes = [_cached_volume(2001, count=2), _cached_volume(2002, count=1)]
+    service = _service_with(
+        [
+            _issue_payload(9001, 2001, "2020-01-01"),
+            _issue_payload(9002, 2001, "2020-02-01"),
+            _issue_payload(9003, 2002, "2020-01-01"),
+            _issue_payload(9004, 2003, "2020-01-01"),  # not requested
+        ]
+    )
+
+    saved = service.backfill_issues(volumes, max_requests=10)
+
+    assert saved == 3
+    assert service.requests_made == 1
+    assert service.cv.issue_requests[0]["filter"] == "volume:2001|2002"
+    assert ComicVineVolume.objects.filter(issues_fetched_at__isnull=False).count() == 2
+
+
+def test_backfill_issues_respects_the_request_budget(settings, monkeypatch):
+    settings.COMICVINE_API_KEY = ""
+    monkeypatch.setattr(ComicVineService, "BACKFILL_GROUP_ISSUES", 2)
+    volumes = [_cached_volume(2001, count=2), _cached_volume(2002, count=2)]
+    service = _service_with([_issue_payload(9001, 2001), _issue_payload(9002, 2002)])
+
+    service.backfill_issues(volumes, max_requests=1)
+
+    assert service.requests_made == 1
+    assert ComicVineIssue.objects.filter(cv_id=9002).exists() is False

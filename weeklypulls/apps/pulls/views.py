@@ -1,9 +1,7 @@
-from django.http import Http404
 import logging
 from django.db.models import OuterRef, Q, F, Subquery
 from django.db.models.functions import Coalesce
 from rest_framework.filters import OrderingFilter, SearchFilter
-from rest_framework.request import clone_request
 from rest_framework.response import Response
 from rest_framework.decorators import action
 
@@ -13,7 +11,6 @@ from rest_framework import routers, serializers, viewsets, status
 from rest_framework.permissions import IsAuthenticated
 from datetime import datetime, timedelta
 from weeklypulls.apps.comicvine.services import ComicVineService
-from django.utils import timezone
 
 from weeklypulls.apps.base.filters import IsOwnerFilterBackend
 from weeklypulls.apps.pull_lists.models import PullList
@@ -425,101 +422,11 @@ class WeeksViewSet(viewsets.ViewSet):
         start_date = target_date - timedelta(days=days_from_monday)
         end_date = start_date + timedelta(days=6)
 
-        # Optionally prime from API (default: on) to ensure uncached issues are present
-        prime = request.query_params.get("prime", "true").lower() != "false"
+        # Fetch the week from ComicVine if it's never been fully fetched or
+        # its data has expired; otherwise serve what's already stored.
         priming_info: dict = {"complete": True, "next_date": None, "next_page": None}
-        should_prime = False
-        if prime:
-            # Use a lightweight week cache to avoid repeated primes within the TTL
-            from weeklypulls.apps.comicvine.models import ComicVineWeek
-
-            week_key = start_date  # Monday
-            week_cache = ComicVineWeek.objects.filter(week_start=week_key).first()
-
-            # Prime if there's no cache, the cache is expired, a previous failure, or priming hasn't completed yet
-            should_prime = (
-                not week_cache
-                or week_cache.is_cache_expired()
-                or week_cache.api_fetch_failed
-                or not getattr(week_cache, "priming_complete", False)
-            )
-
-            logger.info(
-                "WeeksViewSet.retrieve prime check week=%s should_prime=%s has_cache=%s req_id=%s",
-                week_key,
-                should_prime,
-                bool(week_cache),
-                req_id,
-            )
-
-            if should_prime:
-                try:
-                    # Use resume markers if present
-                    resume_date = week_cache.next_date_to_prime if week_cache else None
-                    resume_page = week_cache.current_day_page if week_cache else 1
-                    summary = ComicVineService().prime_issues_for_date_range(
-                        start_date,
-                        end_date,
-                        start_page=resume_page,
-                        resume_date=resume_date,
-                    )
-                    logger.info(
-                        "WeeksViewSet.retrieve primed week=%s summary=%s req_id=%s",
-                        week_key,
-                        summary,
-                        req_id,
-                    )
-                    priming_info = {
-                        "complete": bool(summary.get("complete", True)),
-                        "next_date": summary.get("next_date"),  # date or None
-                        "next_page": summary.get("next_page"),  # int or None
-                    }
-                    # Mark or update cache entry; use shorter TTL when incomplete to retry soon
-                    if not week_cache:
-                        week_cache = ComicVineWeek(week_start=week_key)
-                    complete = bool(summary.get("complete", False))
-                    week_cache.priming_complete = complete
-                    week_cache.reset_api_failure()
-                    # Persist resume markers when not complete
-                    if not complete:
-                        week_cache.next_date_to_prime = summary.get("next_date")
-                        week_cache.current_day_page = int(summary.get("next_page", 1))
-                    else:
-                        week_cache.next_date_to_prime = None
-                        week_cache.current_day_page = 0
-                    if complete:
-                        week_cache.cache_expires = timezone.now() + timedelta(days=7)
-                    else:
-                        week_cache.cache_expires = timezone.now() + timedelta(
-                            seconds=60
-                        )
-                    week_cache.save()
-                except Exception:
-                    # Non-fatal; still try to serve from DB and mark failure
-                    logger.exception(
-                        "WeeksViewSet.retrieve prime error week=%s req_id=%s",
-                        week_key,
-                        req_id,
-                    )
-                    if not week_cache:
-                        week_cache = ComicVineWeek(week_start=week_key)
-                    # Ensure cache_expires has a value to satisfy NOT NULL
-                    if not getattr(week_cache, "cache_expires", None):
-                        week_cache.cache_expires = timezone.now() + timedelta(minutes=5)
-                    week_cache.mark_api_failure()
-                    week_cache.save()
-
-        # If no prime occurred, derive priming info from existing cache if present
-        if not (prime and should_prime):
-            try:
-                if "week_cache" in locals() and week_cache:
-                    priming_info = {
-                        "complete": week_cache.priming_complete,
-                        "next_date": week_cache.next_date_to_prime,
-                        "next_page": week_cache.current_day_page,
-                    }
-            except Exception:
-                pass
+        if request.query_params.get("prime", "true").lower() != "false":
+            priming_info = ComicVineService().prime_week(start_date, max_batches=1)
 
         # Discovery mode: return ALL issues in the Monday–Sunday range (inclusive)
         base_week_qs = ComicVineIssue.objects.filter(
@@ -616,11 +523,7 @@ class SeriesViewSet(viewsets.ViewSet):
         isn't cached but a *different* local match means the fallback above
         never fires.
         """
-        from weeklypulls.apps.comicvine.models import (
-            ComicVineVolume,
-            ComicVinePublisher,
-        )
-        from weeklypulls.apps.comicvine.services import ComicVineService
+        from weeklypulls.apps.comicvine.models import ComicVineVolume
 
         q = (request.query_params.get("q") or "").strip()
         live = (request.query_params.get("live") or "").lower() in (

@@ -61,6 +61,9 @@ class ComicVineVolume(ComicVineCacheModel):
     name = models.CharField(max_length=500)
     start_year = models.IntegerField(null=True, blank=True)
     count_of_issues = models.IntegerField(default=0)
+    # When this volume's full issue list was last fetched (the nightly
+    # backfill), so a count that never matches isn't re-fetched every night.
+    issues_fetched_at = models.DateTimeField(null=True, blank=True)
     # Link to publisher (ComicVine entity). Nullable if unknown.
     publisher = models.ForeignKey(
         ComicVinePublisher,

@@ -52,8 +52,18 @@ class ComicVineService:
                 if hasattr(settings, "COMICVINE_HTTP_TIMEOUT")
                 else 12
             )
-            self.cv = Comicvine(api_key=self.api_key, timeout=http_timeout)
+            self.cv = Comicvine(
+                api_key=self.api_key,
+                timeout=http_timeout,
+                # Our tables are the long-term store and decide when data is
+                # stale. This HTTP cache only absorbs retries and duplicate
+                # requests; simyan's 14-day default would replay old
+                # responses to every refresh inside that window.
+                cache_expiry=self.HTTP_CACHE_EXPIRY,
+            )
             self._count_requests(self.cv)
+
+    HTTP_CACHE_EXPIRY = timedelta(hours=1)
 
     # Real requests (cache misses) and cache hits made through this service.
     # ComicVine allows ~200 requests an hour, so every real one is logged.
@@ -134,9 +144,10 @@ class ComicVineService:
                 f"API ERROR: volume/{volume_id} - Unexpected error: {e} - {took_ms}ms"
             )
 
-        # Mark failure
+        # A volume can't be stored without a publisher, so only an existing
+        # one can record the failure.
         if not volume:
-            volume = ComicVineVolume(cv_id=volume_id, name=f"Volume {volume_id}")
+            return None
         volume.mark_api_failure()
         volume.save()
         return volume
@@ -178,62 +189,157 @@ class ComicVineService:
                 logger.error(f"Error upserting searched volume {cv_volume.id}: {e}")
         return volumes
 
-    def get_volume_issues(self, volume_id: int) -> List[Dict[str, Any]]:
-        """Fetch issues for a volume and upsert them."""
-        if not self.cv:
-            logger.error("ComicVine API not configured")
-            return []
+    # Upper bound on issues fetched per backfill request group (5 requests).
+    BACKFILL_GROUP_ISSUES = 500
 
+    def backfill_issues(
+        self, volumes: List[ComicVineVolume], *, max_requests: int
+    ) -> int:
+        """Fetch every issue of the given volumes, many volumes per request.
+
+        Volumes are grouped (by their ComicVine issue counts) so each group
+        needs at most ~5 requests, using a `volume:a|b|c` filter. Stops
+        before starting a group once max_requests real requests are spent.
+        Returns the number of issues saved.
+        """
         from .models import ComicVineIssue
 
-        try:
-            volume = ComicVineVolume.objects.get(cv_id=volume_id)
-        except ComicVineVolume.DoesNotExist:
-            v = self.get_volume(volume_id)
-            if not v:
-                return []
-            volume = v
+        if not self.cv:
+            return 0
 
-        start = time.time()
-        issues: List[BasicIssue] = []
-        page = 0
-        while page < 3:
-            page += 1
-            page_issues = self._list_issues(
+        groups: List[List[ComicVineVolume]] = []
+        group: List[ComicVineVolume] = []
+        group_issues = 0
+        for volume in volumes:
+            count = max(volume.count_of_issues, 1)
+            if group and (
+                group_issues + count > self.BACKFILL_GROUP_ISSUES
+                or len(group) >= self.VOLUME_BATCH_SIZE
+            ):
+                groups.append(group)
+                group, group_issues = [], 0
+            group.append(volume)
+            group_issues += count
+        if group:
+            groups.append(group)
+
+        saved = 0
+        budget_start = self.requests_made
+        for group in groups:
+            if self.requests_made - budget_start >= max_requests:
+                break
+            by_id = {v.cv_id: v for v in group}
+            expected = sum(max(v.count_of_issues, 1) for v in group)
+            issues = self._list_issues(
                 {
-                    "offset": (page - 1) * 500,
-                    "filter": f"volume:{volume_id}",
-                    "sort": "store_date:asc",
-                }
+                    "filter": "volume:" + "|".join(str(v) for v in by_id),
+                    "sort": "id:asc",
+                },
+                # Room for issues ComicVine added since its count; simyan
+                # stops early when the results run out.
+                max_results=expected + 100,
             )
-            if not page_issues:
-                break
-            issues.extend(page_issues)
-            if len(page_issues) < 500:
-                break
+            for s_issue in issues:
+                volume = by_id.get(s_issue.volume.id)
+                if volume is None:
+                    continue
+                defaults, _, _ = self._build_issue_defaults(s_issue, volume)
+                ComicVineIssue.objects.update_or_create(
+                    cv_id=s_issue.id, defaults=defaults
+                )
+                saved += 1
+            ComicVineVolume.objects.filter(cv_id__in=list(by_id)).update(
+                issues_fetched_at=timezone.now()
+            )
+        return saved
 
-        took_ms = int((time.time() - start) * 1000)
-        logger.info(
-            f"API SUCCESS: issues for volume/{volume_id} - {len(issues)} issues - {took_ms}ms"
+    # A week that ended this long ago won't gain or change issues often
+    # enough to re-fetch automatically.
+    SETTLED_WEEK_AGE = timedelta(weeks=4)
+
+    def week_expiry(self, week_start: datetime.date) -> datetime.datetime:
+        """When a fully fetched week should next be re-fetched."""
+        week_end = week_start + timedelta(days=6)
+        if timezone.now().date() - week_end > self.SETTLED_WEEK_AGE:
+            return timezone.now() + timedelta(days=365)
+        # Recent and upcoming weeks still gain issues and dates.
+        return timezone.now() + timedelta(days=1)
+
+    def prime_week(
+        self, week_start: datetime.date, *, max_batches: int = 1, force: bool = False
+    ) -> Dict[str, Any]:
+        """Fetch a week's issues from ComicVine unless the stored copy is fresh.
+
+        Each batch is up to 100 issues (one request, plus one for any new
+        series). Progress is saved on ComicVineWeek, so a week bigger than
+        max_batches resumes on the next call. Returns the priming state:
+        {"complete", "next_date", "next_page"}.
+        """
+        from .models import ComicVineWeek
+
+        week, _ = ComicVineWeek.objects.get_or_create(
+            week_start=week_start,
+            defaults={"cache_expires": timezone.now(), "priming_complete": False},
         )
+        fresh = (
+            week.priming_complete
+            and not week.is_cache_expired()
+            and not week.api_fetch_failed
+        )
+        if (fresh and not force) or not self.cv:
+            return {
+                "complete": week.priming_complete or not self.cv,
+                "next_date": week.next_date_to_prime,
+                "next_page": week.current_day_page,
+            }
 
-        issue_list: List[Dict[str, Any]] = []
+        # A completed week that expired starts over from the beginning.
+        if week.priming_complete:
+            week.next_date_to_prime = None
+            week.current_day_page = 1
 
-        for s_issue in issues:
-            defaults, store_date, date_added = self._build_issue_defaults(
-                s_issue, volume
-            )
-            ComicVineIssue.objects.update_or_create(cv_id=s_issue.id, defaults=defaults)
-            issue_list.append(
-                {
-                    "id": s_issue.id,
-                    "number": s_issue.number,
-                    "name": s_issue.name,
-                    "date_added": date_added,
-                }
-            )
+        week_end = week_start + timedelta(days=6)
+        summary: Dict[str, Any] = {"complete": False}
+        try:
+            for _ in range(max_batches):
+                summary = self.prime_issues_for_date_range(
+                    week_start,
+                    week_end,
+                    start_page=week.current_day_page or 1,
+                    resume_date=week.next_date_to_prime,
+                )
+                if summary.get("complete"):
+                    week.next_date_to_prime = None
+                    week.current_day_page = 0
+                    break
+                week.next_date_to_prime = summary.get("next_date")
+                week.current_day_page = int(summary.get("next_page") or 1)
+        except Exception:
+            logger.exception("Priming week %s failed", week_start)
+            week.mark_api_failure()
+            week.cache_expires = timezone.now() + timedelta(minutes=5)
+            week.save()
+            return {
+                "complete": False,
+                "next_date": week.next_date_to_prime,
+                "next_page": week.current_day_page,
+            }
 
-        return issue_list
+        week.reset_api_failure()
+        week.priming_complete = bool(summary.get("complete"))
+        week.cache_expires = (
+            self.week_expiry(week_start)
+            if week.priming_complete
+            # Unfinished: let the next request (or the page's auto-continue)
+            # pick up where this one stopped.
+            else timezone.now() + timedelta(seconds=60)
+        )
+        week.save()
+        return {
+            "complete": week.priming_complete,
+            "next_date": week.next_date_to_prime,
+            "next_page": week.current_day_page,
+        }
 
     def prime_issues_for_date_range(
         self,
@@ -280,7 +386,9 @@ class ComicVineService:
                     f"store_date:{range_start.strftime('%Y-%m-%d')}"
                     f"|{end_date.strftime('%Y-%m-%d')}"
                 ),
-                "sort": "store_date:asc",
+                # Unique and stable, so offset paging never skips or repeats an
+                # issue; store_date has ties that may come back in any order.
+                "sort": "id:asc",
             },
             max_results=max_results,
         )
@@ -344,27 +452,25 @@ class ComicVineService:
     def _list_issues(
         self, params: Dict[str, Any], max_results: int = 500
     ) -> List[BasicIssue]:
-        """Call Simyan list_issues, retrying once without cache if the SQLite cache
-        raises a UNIQUE constraint error (seen under concurrency).
+        """Call simyan's list_issues; simyan pages 100 results per request.
+
+        Errors are logged and re-raised: an empty list would be read as "no
+        issues", and a week or series would be saved as complete and empty.
         """
         if not self.cv:
             return []
         start = time.time()
         try:
             result = self.cv.list_issues(params=params, max_results=max_results)
-            took_ms = int((time.time() - start) * 1000)
-            logger.info(
-                f"API SUCCESS: list_issues {params} - {len(result)} issues - {took_ms}ms"
-            )
-            return result
-        except ServiceError as e:
-            took_ms = int((time.time() - start) * 1000)
-            logger.error(f"API ERROR list_issues {params}: {e} - {took_ms}ms")
-            return []
         except Exception as e:
             took_ms = int((time.time() - start) * 1000)
-            logger.error(f"Unexpected error in list_issues {params}: {e} - {took_ms}ms")
-            return []
+            logger.error(f"API ERROR list_issues {params}: {e} - {took_ms}ms")
+            raise
+        took_ms = int((time.time() - start) * 1000)
+        logger.info(
+            f"API SUCCESS: list_issues {params} - {len(result)} issues - {took_ms}ms"
+        )
+        return result
 
     def _get_or_create_publisher(
         self, payload: CVPublisher
@@ -392,15 +498,28 @@ class ComicVineService:
     ) -> Dict[int, ComicVineVolume]:
         """Return the cached volume for each id, fetching uncached ones.
 
-        Uncached volumes are fetched from ComicVine in batches of 100 with an
-        `id:a|b|c` filter. A volume ComicVine gives no publisher for can't be
-        stored (publisher is required), so it's left out, and so are its issues.
+        A volume ComicVine gives no publisher for can't be stored (publisher
+        is required), so it's left out, and so are its issues.
         """
         found: Dict[int, ComicVineVolume] = {
             v.cv_id: v
             for v in ComicVineVolume.objects.filter(cv_id__in=list(names_by_id))
         }
         missing = [vol_id for vol_id in names_by_id if vol_id not in found]
+        found.update(self.refresh_volumes(missing))
+        return found
+
+    def refresh_volumes(self, volume_ids: List[int]) -> Dict[int, ComicVineVolume]:
+        """Fetch volumes from ComicVine, 100 per request, and save them.
+
+        Uses an `id:a|b|c` filter. Returns the saved volumes by id; ids that
+        ComicVine didn't return, or returned without a publisher, are absent.
+        """
+        found: Dict[int, ComicVineVolume] = {}
+        missing = list(volume_ids)
+        existing = {
+            v.cv_id: v for v in ComicVineVolume.objects.filter(cv_id__in=missing)
+        }
         if missing and self.cv:
             for i in range(0, len(missing), self.VOLUME_BATCH_SIZE):
                 chunk = missing[i : i + self.VOLUME_BATCH_SIZE]
@@ -417,7 +536,9 @@ class ComicVineService:
                 for cv_volume in cv_volumes:
                     if cv_volume.publisher is None:
                         continue
-                    found[cv_volume.id] = self._apply_cv_volume_payload(None, cv_volume)
+                    found[cv_volume.id] = self._apply_cv_volume_payload(
+                        existing.get(cv_volume.id), cv_volume
+                    )
         return found
 
     def _apply_cv_volume_payload(
