@@ -3,6 +3,7 @@ import logging
 import datetime
 from datetime import timedelta
 from typing import Optional, Any, TypedDict, Dict, List
+from urllib.parse import parse_qs, urlsplit
 
 from django.conf import settings
 from django.utils import timezone
@@ -52,6 +53,38 @@ class ComicVineService:
                 else 12
             )
             self.cv = Comicvine(api_key=self.api_key, timeout=http_timeout)
+            self._count_requests(self.cv)
+
+    # Real requests (cache misses) and cache hits made through this service.
+    # ComicVine allows ~200 requests an hour, so every real one is logged.
+    requests_made = 0
+    cache_hits = 0
+
+    def _count_requests(self, cv: Comicvine) -> None:
+        session = cv._session
+        send = session.send
+
+        def counted_send(request, **kwargs):
+            start = time.time()
+            response = send(request, **kwargs)
+            if getattr(response, "from_cache", False):
+                self.cache_hits += 1
+            else:
+                self.requests_made += 1
+                url = urlsplit(request.url)
+                # Never log the full URL: its query string holds the API key.
+                filt = parse_qs(url.query).get("filter", [""])[0]
+                logger.info(
+                    "ComicVine request #%s %s filter=%r status=%s %sms",
+                    self.requests_made,
+                    url.path.removeprefix("/api"),
+                    filt,
+                    response.status_code,
+                    int((time.time() - start) * 1000),
+                )
+            return response
+
+        session.send = counted_send
 
     # -------------------------
     # Public API
@@ -224,9 +257,6 @@ class ComicVineService:
 
         from .models import ComicVineIssue
 
-        budget_seconds = 10
-        budget_start = time.time()
-
         delta_days = (timezone.now().date() - start_date).days
         weeks_back = max(0, delta_days // 7)
         ttl_days = weeks_back + 1
@@ -260,14 +290,12 @@ class ComicVineService:
         # the difference between a week loading in a few clicks or never.
         volumes = self._ensure_volumes({i.volume.id: i.volume.name for i in issues})
 
+        # Saving is database-only, so the whole batch is stored: a time budget
+        # here only threw away a ComicVine response we'd already paid for.
         processed = 0
-        budget_exhausted = False
+        failed = False
         try:
             for s_issue in issues:
-                if time.time() - budget_start > budget_seconds:
-                    budget_exhausted = True
-                    break
-
                 volume = volumes.get(s_issue.volume.id)
                 if volume is not None:
                     defaults, _, _ = self._build_issue_defaults(s_issue, volume)
@@ -280,15 +308,16 @@ class ComicVineService:
                     )
 
                 processed += 1
-        except Exception as e:
-            logger.error(
-                f"Unexpected error processing weekly issues for {range_start}..{end_date}: {e}"
+        except Exception:
+            # Resume from the first unsaved issue rather than marking the
+            # week complete with a gap in it.
+            failed = True
+            logger.exception(
+                "Error saving weekly issues for %s..%s", range_start, end_date
             )
 
-        # If we hit max_results, there may be more beyond this batch even
-        # though we processed all of it without running out of budget.
         more_available = len(issues) >= max_results
-        complete = not budget_exhausted and not more_available
+        complete = not failed and not more_available
 
         summary = {
             "created": 0,

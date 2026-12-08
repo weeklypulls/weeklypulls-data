@@ -1,8 +1,15 @@
 """Checks that ComicVineService still maps Simyan's schemas onto our models."""
 
+import json
+import logging
+import threading
 from datetime import date, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
 
 from django.utils import timezone
+from simyan.comicvine import Comicvine
 from simyan.schemas.issue import BasicIssue
 from simyan.schemas.volume import BasicVolume, Volume
 
@@ -197,4 +204,88 @@ def test_weekly_prime_skips_lookup_when_series_are_cached(settings):
     service.prime_issues_for_date_range(date(2026, 11, 30), date(2026, 12, 6))
 
     assert fake.volume_requests == []
+    assert ComicVineIssue.objects.filter(cv_id=9001).exists()
+
+
+@pytest.fixture
+def fake_comicvine_server():
+    """A local stand-in for the ComicVine API that counts real requests."""
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = json.dumps(
+                {
+                    "status_code": 1,
+                    "error": "OK",
+                    "number_of_total_results": 0,
+                    "number_of_page_results": 0,
+                    "limit": 100,
+                    "offset": 0,
+                    "results": [],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", hits
+    server.shutdown()
+
+
+def test_service_counts_real_requests_and_cache_hits(
+    settings, tmp_path, fake_comicvine_server, caplog
+):
+    base_url, hits = fake_comicvine_server
+    settings.COMICVINE_API_KEY = ""
+    service = ComicVineService()
+    service.cv = Comicvine(
+        api_key="secret-key",
+        base_url=base_url,
+        cache_path=tmp_path / "cache.sqlite",
+        ratelimit_path=tmp_path / "ratelimit.sqlite",
+    )
+    service._count_requests(service.cv)
+
+    with caplog.at_level(logging.INFO):
+        service.cv.list_volumes({"filter": "id:1|2"})
+        service.cv.list_volumes({"filter": "id:1|2"})  # identical: cached
+        service.cv.list_volumes({"filter": "id:3"})
+
+    assert len(hits) == 2
+    assert (service.requests_made, service.cache_hits) == (2, 1)
+    assert "filter='id:1|2'" in caplog.text
+    assert "secret-key" not in caplog.text
+
+
+def test_weekly_prime_failure_resumes_instead_of_completing(settings, monkeypatch):
+    settings.COMICVINE_API_KEY = ""
+    fake = FakeComicvine(
+        issues=[_issue_payload(9001, 2002), _issue_payload(9002, 2002)],
+        volumes=[_volume_payload(2002)],
+    )
+    service = ComicVineService()
+    service.cv = fake
+    build = service._build_issue_defaults
+    calls = []
+
+    def flaky_build(s_issue, volume):
+        calls.append(s_issue.id)
+        if len(calls) == 2:
+            raise RuntimeError("database hiccup")
+        return build(s_issue, volume)
+
+    monkeypatch.setattr(service, "_build_issue_defaults", flaky_build)
+
+    summary = service.prime_issues_for_date_range(date(2026, 11, 30), date(2026, 12, 6))
+
+    assert summary["complete"] is False
+    assert summary["next_page"] == 2  # resume at the issue that failed
     assert ComicVineIssue.objects.filter(cv_id=9001).exists()
