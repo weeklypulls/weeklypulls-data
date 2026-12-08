@@ -7,6 +7,11 @@ from django.db.models import Count, F, Q
 from django.utils import timezone
 from sentry_sdk.crons import monitor
 
+from weeklypulls.apps.comicvine.http import (
+    CACHE_STALE_FALLBACK,
+    PostgresCache,
+    prune_request_log,
+)
 from weeklypulls.apps.comicvine.models import ComicVineVolume
 from weeklypulls.apps.comicvine.services import ComicVineService
 from weeklypulls.apps.pulls.models import Pull
@@ -105,6 +110,13 @@ class Command(BaseCommand):
         if backfill and remaining() > 0:
             saved = service.backfill_issues(backfill, max_requests=remaining())
             self.stdout.write(f"Backfilled {saved} issues for {len(backfill)} series")
+
+        # 4. Housekeeping: old cached responses and request-log rows.
+        pruned = PostgresCache().prune(older_than=CACHE_STALE_FALLBACK)
+        pruned_log = prune_request_log()
+        self.stdout.write(
+            f"Pruned {pruned} cached responses, {pruned_log} request-log rows"
+        )
 
         self.stdout.write(
             self.style.SUCCESS(

@@ -74,7 +74,9 @@ requests==2.34.2
     #   requests-ratelimiter
     #   simyan
 requests-cache==1.3.3
-    # via simyan
+    # via
+    #   -r requirements.in
+    #   simyan
 requests-ratelimiter==0.10.0
     # via simyan
 sentry-sdk==3.0.1

@@ -14,6 +14,7 @@ from simyan.schemas.volume import BasicVolume
 from simyan.schemas.generic_entries import GenericEntry as CVPublisher
 from simyan.errors import ServiceError
 
+from .http import make_comicvine
 from .models import ComicVineVolume, ComicVinePublisher
 
 logger = logging.getLogger(__name__)
@@ -52,18 +53,9 @@ class ComicVineService:
                 if hasattr(settings, "COMICVINE_HTTP_TIMEOUT")
                 else 12
             )
-            self.cv = Comicvine(
-                api_key=self.api_key,
-                timeout=http_timeout,
-                # Our tables are the long-term store and decide when data is
-                # stale. This HTTP cache only absorbs retries and duplicate
-                # requests; simyan's 14-day default would replay old
-                # responses to every refresh inside that window.
-                cache_expiry=self.HTTP_CACHE_EXPIRY,
-            )
+            # Cache and rate limit live in Postgres, shared by every process.
+            self.cv = make_comicvine(self.api_key, http_timeout)
             self._count_requests(self.cv)
-
-    HTTP_CACHE_EXPIRY = timedelta(hours=1)
 
     # Real requests (cache misses) and cache hits made through this service.
     # ComicVine allows ~200 requests an hour, so every real one is logged.
@@ -230,15 +222,21 @@ class ComicVineService:
                 break
             by_id = {v.cv_id: v for v in group}
             expected = sum(max(v.count_of_issues, 1) for v in group)
-            issues = self._list_issues(
-                {
-                    "filter": "volume:" + "|".join(str(v) for v in by_id),
-                    "sort": "id:asc",
-                },
-                # Room for issues ComicVine added since its count; simyan
-                # stops early when the results run out.
-                max_results=expected + 100,
-            )
+            try:
+                issues = self._list_issues(
+                    {
+                        "filter": "volume:" + "|".join(str(v) for v in by_id),
+                        "sort": "id:asc",
+                    },
+                    # Room for issues ComicVine added since its count; simyan
+                    # stops early when the results run out.
+                    max_results=expected + 100,
+                )
+            except Exception:
+                # Budget used up or ComicVine down: keep what's saved and
+                # let the next run continue.
+                logger.warning("Issue backfill stopped early", exc_info=True)
+                break
             for s_issue in issues:
                 volume = by_id.get(s_issue.volume.id)
                 if volume is None:

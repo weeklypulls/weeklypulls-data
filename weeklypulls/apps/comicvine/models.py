@@ -158,3 +158,38 @@ class ComicVineWeek(ComicVineCacheModel):
 
     def __str__(self):
         return f"Week starting {self.week_start} (expires {self.cache_expires:%Y-%m-%d %H:%M})"
+
+
+class ComicVineHTTPResponse(models.Model):
+    """A raw ComicVine API response, cached so the same request isn't paid
+    for twice. Written and read by requests-cache (see http.py); the body is
+    zlib-compressed JSON. The API key is stripped before saving."""
+
+    key = models.CharField(max_length=64, primary_key=True)
+    value = models.BinaryField()
+    url = models.TextField(blank=True)
+    expires = models.DateTimeField(null=True, blank=True, db_index=True)
+    created_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "comicvine_http_responses"
+        verbose_name = "ComicVine HTTP response"
+
+    def __str__(self):
+        return self.url or self.key
+
+
+class ComicVineRequest(models.Model):
+    """One real request sent to ComicVine. The rate gate counts these to
+    keep every process (web and nightly job) inside one shared budget."""
+
+    id = models.BigAutoField(primary_key=True)
+    resource = models.CharField(max_length=40)
+    at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        db_table = "comicvine_requests"
+        indexes = [models.Index(fields=["resource", "at"])]
+
+    def __str__(self):
+        return f"{self.resource} at {self.at:%Y-%m-%d %H:%M:%S}"
