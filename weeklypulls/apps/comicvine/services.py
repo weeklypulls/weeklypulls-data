@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from simyan.comicvine import Comicvine
 from simyan.schemas.issue import BasicIssue
-from simyan.schemas.volume import Volume as CVVolume
+from simyan.schemas.volume import BasicVolume
 from simyan.schemas.generic_entries import GenericEntry as CVPublisher
 from simyan.errors import ServiceError
 
@@ -227,7 +227,6 @@ class ComicVineService:
         budget_seconds = 10
         budget_start = time.time()
 
-        volume_cache: dict[int, Optional[ComicVineVolume]] = {}
         delta_days = (timezone.now().date() - start_date).days
         weeks_back = max(0, delta_days // 7)
         ttl_days = weeks_back + 1
@@ -256,6 +255,11 @@ class ComicVineService:
             max_results=max_results,
         )
 
+        # Look up every series in this batch at once: one request instead of
+        # one per new series, which at ComicVine's 200 requests/hour limit is
+        # the difference between a week loading in a few clicks or never.
+        volumes = self._ensure_volumes({i.volume.id: i.volume.name for i in issues})
+
         processed = 0
         budget_exhausted = False
         try:
@@ -264,14 +268,7 @@ class ComicVineService:
                     budget_exhausted = True
                     break
 
-                vol = s_issue.volume
-                vol_id = vol.id
-                vol_name = vol.name
-
-                volume = volume_cache.get(vol_id)
-                if volume is None:
-                    volume = self._ensure_volume(vol_id, vol_name, None)
-                    volume_cache[vol_id] = volume
+                volume = volumes.get(s_issue.volume.id)
                 if volume is not None:
                     defaults, _, _ = self._build_issue_defaults(s_issue, volume)
                     # Override per-issue cache TTL based on week recency
@@ -358,66 +355,44 @@ class ComicVineService:
         except Exception:
             return None
 
-    def _ensure_volume(
-        self,
-        vol_id: int,
-        vol_name: Optional[str],
-        publisher: Optional[CVPublisher] = None,
-    ) -> Optional[ComicVineVolume]:
-        try:
-            volume = ComicVineVolume.objects.get(cv_id=vol_id)
-            if not volume.publisher:
-                pub_obj = None
-                if publisher:
-                    pub_obj = self._get_or_create_publisher(publisher)
-                if not pub_obj and self.cv:
-                    try:
-                        cv_volume = self.cv.get_volume(vol_id)
-                        pub = (
-                            cv_volume.publisher
-                            if hasattr(cv_volume, "publisher")
-                            else None
-                        )
-                        if pub is not None:
-                            pub_obj = self._get_or_create_publisher(pub)
-                    except BaseException:
-                        pass
-                if pub_obj:
-                    volume.publisher = pub_obj
-                    volume.save(update_fields=["publisher"])
-            return volume
-        except ComicVineVolume.DoesNotExist:
-            publisher_obj = (
-                self._get_or_create_publisher(publisher) if publisher else None
-            )
-            if not publisher_obj and self.cv:
+    # ComicVine's list endpoints return at most 100 results per request.
+    VOLUME_BATCH_SIZE = 100
+
+    def _ensure_volumes(
+        self, names_by_id: Dict[int, Optional[str]]
+    ) -> Dict[int, ComicVineVolume]:
+        """Return the cached volume for each id, fetching uncached ones.
+
+        Uncached volumes are fetched from ComicVine in batches of 100 with an
+        `id:a|b|c` filter. A volume ComicVine gives no publisher for can't be
+        stored (publisher is required), so it's left out, and so are its issues.
+        """
+        found: Dict[int, ComicVineVolume] = {
+            v.cv_id: v
+            for v in ComicVineVolume.objects.filter(cv_id__in=list(names_by_id))
+        }
+        missing = [vol_id for vol_id in names_by_id if vol_id not in found]
+        if missing and self.cv:
+            for i in range(0, len(missing), self.VOLUME_BATCH_SIZE):
+                chunk = missing[i : i + self.VOLUME_BATCH_SIZE]
                 try:
-                    cv_volume = self.cv.get_volume(vol_id)
-                    pub = cv_volume.publisher
-
-                    if pub is not None:
-                        publisher_obj = self._get_or_create_publisher(pub)
-                    vol_name = cv_volume.name
-                except BaseException:
-                    pass
-
-            if not publisher_obj:
-                return None
-
-            volume = ComicVineVolume(
-                cv_id=vol_id,
-                name=vol_name or f"Volume {vol_id}",
-                start_year=None,
-                count_of_issues=0,
-                publisher=publisher_obj,
-                cache_expires=timezone.now() + timedelta(days=30),
-            )
-            volume.reset_api_failure()
-            volume.save()
-            return volume
+                    cv_volumes = self.cv.list_volumes(
+                        {"filter": "id:" + "|".join(str(v) for v in chunk)},
+                        max_results=self.VOLUME_BATCH_SIZE,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Batch volume lookup failed for %s ids", len(chunk)
+                    )
+                    continue
+                for cv_volume in cv_volumes:
+                    if cv_volume.publisher is None:
+                        continue
+                    found[cv_volume.id] = self._apply_cv_volume_payload(None, cv_volume)
+        return found
 
     def _apply_cv_volume_payload(
-        self, volume: Optional[ComicVineVolume], cv_volume: CVVolume
+        self, volume: Optional[ComicVineVolume], cv_volume: BasicVolume
     ) -> ComicVineVolume:
         vol_id = cv_volume.id
 
