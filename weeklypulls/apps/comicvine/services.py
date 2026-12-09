@@ -551,6 +551,17 @@ class ComicVineService:
         volume.name = name or (f"Volume {vol_id}" if vol_id else volume.name)
         volume.start_year = cv_volume.start_year
         volume.count_of_issues = cv_volume.issue_count or 0
+        volume.summary = cv_volume.summary
+        image = cv_volume.image
+        volume.image_small_url = str(image.small_url) if image else None
+        volume.image_medium_url = str(image.medium_url) if image else None
+        volume.site_url = str(cv_volume.site_url) if cv_volume.site_url else None
+        first, last = cv_volume.first_issue, cv_volume.last_issue
+        volume.first_issue_number = first.number if first else None
+        volume.first_issue_name = first.name if first else None
+        volume.last_issue_number = last.number if last else None
+        volume.last_issue_name = last.name if last else None
+        volume.details_fetched_at = timezone.now()
         pub = cv_volume.publisher
 
         if pub is not None:

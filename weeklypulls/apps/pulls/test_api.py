@@ -152,6 +152,86 @@ def test_series_search_and_detail(api_client, volume, issues):
     assert len(response.json()["comics"]) == 2
 
 
+def test_series_search_includes_details_and_pull(api_client, volume, issues, pull):
+    volume.summary = "The main series."
+    volume.first_issue_name = "Beginnings"
+    volume.first_issue_number = "1"
+    volume.details_fetched_at = timezone.now()
+    volume.save()
+
+    result = api_client.get("/series/?q=test").json()["results"][0]
+
+    assert result["summary"] == "The main series."
+    assert result["first_issue"] == {"number": "1", "name": "Beginnings"}
+    assert result["last_issue"] is None
+    assert result["latest_issue_date"] == "2026-12-02"
+    assert result["pull_id"] == str(pull.id)
+
+
+def test_series_search_fills_missing_details_in_one_batch(
+    api_client, volume, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        "weeklypulls.apps.comicvine.services.ComicVineService.refresh_volumes",
+        lambda self, ids: calls.append(ids) or {},
+    )
+
+    api_client.get("/series/?q=test")
+    volume.details_fetched_at = timezone.now()
+    volume.save()
+    api_client.get("/series/?q=test")
+
+    assert calls == [[volume.cv_id]]
+
+
+def _record_backfills(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "weeklypulls.apps.comicvine.services.ComicVineService.backfill_issues",
+        lambda self, volumes, max_requests: calls.append(
+            ([v.cv_id for v in volumes], max_requests)
+        ),
+    )
+    return calls
+
+
+def test_new_pull_loads_its_issues(api_client, user, volume, monkeypatch):
+    calls = _record_backfills(monkeypatch)
+    my_list = PullList.objects.create(title="Mine", owner=user)
+
+    api_client.post(
+        "/pulls/",
+        {"pull_list_id": str(my_list.id), "series_id": volume.cv_id},
+        format="json",
+    )
+
+    assert calls == [([volume.cv_id], 1)]
+
+
+def test_new_pull_skips_loading_when_stored_or_too_long(
+    api_client, user, volume, issues, monkeypatch
+):
+    calls = _record_backfills(monkeypatch)
+    my_list = PullList.objects.create(title="Mine", owner=user)
+    long_series = ComicVineVolume.objects.create(
+        cv_id=3000,
+        name="Long Series",
+        count_of_issues=400,
+        publisher=volume.publisher,
+        cache_expires=timezone.now() + timedelta(days=1),
+    )
+
+    for series_id in (volume.cv_id, long_series.cv_id):  # all stored; too long
+        api_client.post(
+            "/pulls/",
+            {"pull_list_id": str(my_list.id), "series_id": series_id},
+            format="json",
+        )
+
+    assert calls == []
+
+
 def test_other_users_cannot_see_pull(api_client, pull, django_user_model):
     from rest_framework.test import APIClient
 

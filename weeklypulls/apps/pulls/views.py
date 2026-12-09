@@ -1,6 +1,6 @@
 import logging
 from django.db import transaction
-from django.db.models import OuterRef, Q, F, Subquery
+from django.db.models import Count, Max, OuterRef, Q, F, Subquery
 from django.db.models.functions import Coalesce
 from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.response import Response
@@ -92,19 +92,6 @@ class PullSerializer(serializers.HyperlinkedModelSerializer):
             "created_at",
         )
         read_only_fields = ("created_at",)
-
-
-class VolumeSearchPublisherSerializer(serializers.Serializer):
-    id = serializers.IntegerField()
-    name = serializers.CharField()
-
-
-class VolumeSearchSerializer(serializers.Serializer):
-    id = serializers.IntegerField()
-    name = serializers.CharField()
-    start_year = serializers.IntegerField(allow_null=True, required=False)
-    issue_count = serializers.IntegerField()
-    publisher = VolumeSearchPublisherSerializer(allow_null=True)
 
 
 class PublisherSerializer(serializers.Serializer):
@@ -311,7 +298,33 @@ class PullViewSet(viewsets.ModelViewSet):
                 objs.append(obj)
             serializer.instance = objs
         else:
-            serializer.save(owner=self.request.user)
+            pull = serializer.save(owner=self.request.user)
+            self._load_new_series_issues(pull.series_id)
+
+    # A new pull's issues are loaded right away so its page isn't empty
+    # until the nightly backfill. Only series that fit in one request (100
+    # issues, ~10s), which keeps the single web worker well inside its
+    # timeout; longer series are left to the nightly job, since backfill
+    # fetches a whole series once it starts on it.
+    NEW_PULL_MAX_ISSUES = 100
+
+    def _load_new_series_issues(self, series_id):
+        volume = (
+            ComicVineVolume.objects.filter(cv_id=series_id)
+            .annotate(stored=Count("issues"))
+            .first()
+        )
+        if (
+            volume is None
+            or volume.stored >= volume.count_of_issues
+            or volume.count_of_issues > self.NEW_PULL_MAX_ISSUES
+        ):
+            return
+        try:
+            ComicVineService().backfill_issues([volume], max_requests=1)
+        except Exception:
+            # The pull is saved either way; the nightly job will retry.
+            logger.exception("Loading issues for new pull of %s failed", series_id)
 
     def _set_read(self, request, read: bool):
         """Add or remove one issue id in this pull's read list.
@@ -643,8 +656,42 @@ class SeriesViewSet(viewsets.ViewSet):
                 else:
                     results = svc.search_volumes(q, limit=limit)
 
+        return Response(
+            {"results": self._search_payload(request, results, live)},
+            status=status.HTTP_200_OK,
+        )
+
+    def _search_payload(self, request, results, live):
+        """Results with what helps choose between them: cover, summary, first
+        and latest issue, and whether the user already pulls it."""
+        ids = [v.cv_id for v in results]
+        # Volumes saved before details were stored get them in one batched
+        # request (100 per request); after that they come from our database.
+        missing = [v.cv_id for v in results if v.details_fetched_at is None]
+        if missing and not live:
+            ComicVineService().refresh_volumes(
+                missing[: ComicVineService.VOLUME_BATCH_SIZE]
+            )
+        volumes = {
+            v.cv_id: v
+            for v in ComicVineVolume.objects.filter(cv_id__in=ids)
+            .select_related("publisher")
+            .annotate(latest_issue_date=Max("issues__date"))
+        }
+        pull_ids = dict(
+            Pull.objects.filter(
+                pull_list__owner=request.user, series_id__in=ids
+            ).values_list("series_id", "id")
+        )
+
+        def issue(number, name):
+            return {"number": number, "name": name} if number or name else None
+
         payload = []
-        for v in results:
+        for cv_id in ids:
+            v = volumes.get(cv_id)
+            if v is None:
+                continue
             payload.append(
                 {
                     "id": v.cv_id,
@@ -656,10 +703,17 @@ class SeriesViewSet(viewsets.ViewSet):
                         if v.publisher
                         else None
                     ),
+                    "summary": v.summary,
+                    "image_small_url": v.image_small_url,
+                    "image_medium_url": v.image_medium_url,
+                    "site_url": v.site_url,
+                    "first_issue": issue(v.first_issue_number, v.first_issue_name),
+                    "last_issue": issue(v.last_issue_number, v.last_issue_name),
+                    "latest_issue_date": v.latest_issue_date,
+                    "pull_id": (str(pull_ids[cv_id]) if cv_id in pull_ids else None),
                 }
             )
-
-        return Response({"results": payload}, status=status.HTTP_200_OK)
+        return payload
 
     def retrieve(self, request, pk=None):
         """Return ComicVine volume details and issues for a given series (volume cv_id)."""

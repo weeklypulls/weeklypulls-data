@@ -388,6 +388,27 @@ def test_refresh_volumes_batches_and_updates_existing(settings):
     assert ComicVineVolume.objects.get(cv_id=2001).count_of_issues == 9
 
 
+def test_volume_details_are_saved_from_payloads_we_already_get(settings):
+    settings.COMICVINE_API_KEY = ""
+    payload = _volume_payload(2001) | {
+        "deck": "Collects issues #1-5.",
+        "first_issue": _entry(7001, "Volume 1: Beginnings") | {"issue_number": "1"},
+        "last_issue": _entry(7003, "Volume 3") | {"issue_number": "3"},
+    }
+    service = _service_with(fake_volumes=[payload])
+
+    service.refresh_volumes([2001])
+
+    volume = ComicVineVolume.objects.get(cv_id=2001)
+    assert volume.summary == "Collects issues #1-5."
+    assert volume.first_issue_name == "Volume 1: Beginnings"
+    assert (volume.last_issue_number, volume.last_issue_name) == ("3", "Volume 3")
+    assert volume.image_small_url == IMAGE["small_url"]
+    assert volume.image_medium_url == IMAGE["medium_url"]
+    assert volume.site_url == URL
+    assert volume.details_fetched_at is not None
+
+
 def test_backfill_issues_fetches_many_series_per_request(settings):
     settings.COMICVINE_API_KEY = ""
     volumes = [_cached_volume(2001, count=2), _cached_volume(2002, count=1)]

@@ -64,6 +64,18 @@ class ComicVineVolume(ComicVineCacheModel):
     # When this volume's full issue list was last fetched (the nightly
     # backfill), so a count that never matches isn't re-fetched every night.
     issues_fetched_at = models.DateTimeField(null=True, blank=True)
+    # Details from the volume payloads we already receive, shown when
+    # choosing a series (e.g. to tell a series from its trade collections).
+    # details_fetched_at is null for volumes saved before these existed.
+    summary = models.TextField(null=True, blank=True)  # ComicVine's "deck"
+    image_small_url = models.URLField(max_length=500, null=True, blank=True)
+    image_medium_url = models.URLField(max_length=500, null=True, blank=True)
+    site_url = models.URLField(max_length=500, null=True, blank=True)
+    first_issue_number = models.CharField(max_length=50, null=True, blank=True)
+    first_issue_name = models.CharField(max_length=500, null=True, blank=True)
+    last_issue_number = models.CharField(max_length=50, null=True, blank=True)
+    last_issue_name = models.CharField(max_length=500, null=True, blank=True)
+    details_fetched_at = models.DateTimeField(null=True, blank=True)
     # Link to publisher (ComicVine entity). Nullable if unknown.
     publisher = models.ForeignKey(
         ComicVinePublisher,
